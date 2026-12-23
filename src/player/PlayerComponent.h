@@ -10,6 +10,7 @@
 #include <QTextStream>
 
 #include <functional>
+#include <optional>
 
 #include "ComponentManager.h"
 #include "QtHelper.h"
@@ -49,6 +50,11 @@ public:
   // is updating the next item that should be played (for the purpose of gapless audio).
   // If you want to wipe everything, use stop().
   Q_INVOKABLE void clearQueue();
+
+  // Replace the queued items with one music track that continues gaplessly when
+  // the current one ends. nextTrackStarted(id) is emitted instead of finished()
+  // when that happens. Does nothing if playback has already ended.
+  Q_INVOKABLE void queueNextTrack(const QString& id, const QString& url, const QVariantMap& metadata);
 
   Q_INVOKABLE virtual void seekTo(qint64 ms);
 
@@ -187,6 +193,8 @@ Q_SIGNALS:
   void finished();                // playback finished successfully
   void canceled();                // playback was stopped (by user/via API)
   void error(const QString& msg); // playback stopped due to external error
+  // The track queued with queueNextTrack() took over without playback stopping.
+  void nextTrackStarted(const QString& id);
   // To be phased out. Raised on finished() and canceled().
   void stopped();                 // playback finished successfully, or was stopped with stop()
   void stateChanged(State newState, State oldState); // all state changes
@@ -240,6 +248,7 @@ private:
   void loadWithOptions(const QVariantMap& options);
   void setQtQuickWindow(QQuickWindow* window);
   void updatePlaybackState();
+  void announceMetadata(const QString& url, const QVariantMap& metadata);
   void handleMpvEvent(mpv_event *event);
   // Add or remove the lavcac3enc filter depending on the current audio codec.
   // The filter must not be used for codecs that are already passed through.
@@ -282,6 +291,14 @@ private:
   QVariant m_currentSubtitleStream;
   QVariant m_currentAudioStream;
   QRect m_videoRectangle;
+
+  struct NextTrack
+  {
+    QString id;
+    QString url;
+    QVariantMap metadata;
+  };
+  std::optional<NextTrack> m_nextTrack;
 
   QVariantList m_webPlaylist;
   QString m_currentWebPlaylistItemId;

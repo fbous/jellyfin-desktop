@@ -131,6 +131,9 @@ void PlayerComponent::initializeMpv()
   // See: https://github.com/plexinc/plex-media-player/issues/736
   m_mpv->setProperty( "cache-seek-min", 5000);
 
+  // Open the next track early, so that slow connections don't cause a gap.
+  m_mpv->setProperty( "prefetch-playlist", true);
+
   // Disable ytdl
   m_mpv->setProperty( "ytdl", false);
 
@@ -347,8 +350,51 @@ void PlayerComponent::queueMedia(const QString& url, const QVariantMap& options,
 
   m_mpv->command( command);
 
+  announceMetadata(url, metadata);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PlayerComponent::queueNextTrack(const QString& id, const QString& url, const QVariantMap& metadata)
+{
+  if (!m_mpv) {
+    qWarning() << "PlayerComponent::queueNextTrack: mpv not initialized yet";
+    return;
+  }
+
+  clearQueue();
+
+  // If the current track has just ended, finished() is reported and it's too late.
+  handleMpvEvents();
+  if (!m_inPlayback)
+    return;
+
+  // Should it end right now, append-play still starts the queued track.
+  QStringList command;
+  command << "loadfile" << QUrl(url).toString(QUrl::FullyEncoded) << "append-play";
+
+#if MPV_CLIENT_API_VERSION >= MPV_MAKE_VERSION(2, 3)
+  command << "-1"; // insert_at_idx
+#endif
+
+  // The audio stream is selected in the preloaded hook. "pause" has to be set, because
+  // mpv restores the value from before the current file (possibly paused) when it ends.
+  QString extraArgs = "aid=no,sid=no,vid=no,pause=no";
+
+  QString userAgent = metadata["headers"].toMap()["User-Agent"].toString();
+  if (userAgent.size())
+    extraArgs += ",user-agent=" + userAgent;
+
+  command << extraArgs;
+
+  m_nextTrack = NextTrack{id, url, metadata};
+  m_mpv->command( command);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+void PlayerComponent::announceMetadata(const QString& url, const QVariantMap& metadata)
+{
   QVariantMap jellyfinMetadata = metadata["metadata"].toMap();
-  QUrl jellyfinBaseUrl = qurl.adjusted(QUrl::RemovePath | QUrl::RemoveQuery);
+  QUrl jellyfinBaseUrl = QUrl(url).adjusted(QUrl::RemovePath | QUrl::RemoveQuery);
   emit onMetaData(jellyfinMetadata, jellyfinBaseUrl);
 
   // Request album art from the provider
@@ -507,11 +553,24 @@ void PlayerComponent::handleMpvEvent(mpv_event *event)
     case MPV_EVENT_START_FILE:
     {
       m_inPlayback = true;
+      if (m_nextTrack)
+      {
+        const NextTrack next = *m_nextTrack;
+        m_nextTrack.reset();
+        m_positionMs = 0;
+        m_lastPositionUpdateMs = -1;
+        emit nextTrackStarted(next.id);
+        announceMetadata(next.url, next.metadata);
+      }
       break;
     }
     case MPV_EVENT_END_FILE:
     {
       auto *endFile = static_cast<mpv_event_end_file*>(event->data);
+
+      // The queued track is about to start, so playback isn't finished.
+      if (endFile->reason == MPV_END_FILE_REASON_EOF && m_nextTrack)
+        break;
 
       m_inPlayback = false;
       m_playbackCanceled = false;
@@ -840,6 +899,7 @@ void PlayerComponent::stop()
     qWarning() << "PlayerComponent::stop: mpv not initialized yet";
     return;
   }
+  m_nextTrack.reset();
   QStringList args("stop");
   m_mpv->command( args);
 }
@@ -853,6 +913,12 @@ void PlayerComponent::clearQueue()
   }
   QStringList args("playlist_clear");
   m_mpv->command( args);
+
+  // mpv may have moved on to the queued track before it could be removed. Process
+  // that first, so that the track is still reported as started.
+  if (m_nextTrack)
+    handleMpvEvents();
+  m_nextTrack.reset();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
